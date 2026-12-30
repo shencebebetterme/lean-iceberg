@@ -4,6 +4,26 @@
 
 [English](README.md) · [Lean 证明](Iceberg.lean) · [离线复验](#离线复验) · [重新采集](#重新采集) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
 
+## 普通表的引擎升级验收
+
+[外部表接入手册](UPGRADE.zh-CN.md)介绍如何在固定快照上比较 PyIceberg、DuckDB 和第三方引擎。
+直接使用业务列，支持 identity 分区、位置删除、空值、谓词和投影。无需增加人工行号。
+[零售记录](upgrades/retail)中，旧版引擎返回 80 行，正确结果为 78 行，两条额外的订单与正常订单完全相同。
+[Lean 证明](Iceberg/Upgrade.lean)核对每种元组的出现次数，还能证明此处的故障结果等同于完全忽略删除文件后的查询结果。
+
+```sh
+lake build
+s=upgrades/retail
+python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/duckdb.json"
+# 历史版本应被拒绝，退出码 1
+python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/candidate.json"
+```
+
+实时测试还通过真实 PyIceberg 目录提交 6,005 行订单明细，并覆盖 65,536 行的物理输入边界。
+需要精确核对物理行身份及有序分页时，可使用下方带审计列的原有模式。
+
+## 带审计列的分页和删除定位
+
 > **两页金额都是 8、8。将同一个条件下推到 PyIceberg 0.10.0 后，已删除的第 2 行重新出现，第 4 行被挤出首页。**
 
 在同一快照上选出 `amount >= 7 AND file_id >= 1` 的记录，按 `(file_id, ordinal)` 升序取前两行。下表行号均从 `data/part-1.parquet` 的第 0 行开始计数。测试表在本地构造。两版 PyIceberg 都直接运行原始发行包，采集时保留实际返回结果。
@@ -90,7 +110,7 @@ meta=$(.venv/bin/python scripts/fixture.py "$out/table")
 python3 -S scripts/compare.py "$out/post/scan.json" "$out/pushed/scan.json"
 ```
 
-接入自己的可信本地测试表时，用 `--metadata` 指定 `<表根目录>/metadata/` 下的元数据文件。限无分区 v2 表，模式编号和分区规范编号均为 0，只有一个模式。三个字段为必填 int64 `file_id`（字段 1）、必填 int64 `ordinal`（字段 2）和可空 int64 `amount`（字段 3）。前两列用于审计。[独立读取脚本](scripts/inventory.py)在过滤前按 URI 字典序和物理行号逐项检查它们。脚本使用 fastavro 直接读取当前快照的清单列表和有效条目，解析继承的数据序列号，再按字段编号读取完整 Parquet 文件。删除文件仅含有序的 `file_path`、`pos`，所有引用均指向存续的数据文件。所有路径需为表目录下规范的本地文件 URI。[输入范围](scripts/model.py)包括最多 8 个数据文件、8 个删除文件、共 64 行原始数据和 64 条删除记录。每个调度到的文件对应一个任务，页长为 0 至 64。
+在此分页模式下接入带审计列的测试表时，用 `--metadata` 指定 `<表根目录>/metadata/` 下的元数据文件。限无分区 v2 表，模式编号和分区规范编号均为 0，只有一个模式。三个字段为必填 int64 `file_id`（字段 1）、必填 int64 `ordinal`（字段 2）和可空 int64 `amount`（字段 3）。前两列用于审计。[独立读取脚本](scripts/inventory.py)在过滤前按 URI 字典序和物理行号逐项检查它们。脚本使用 fastavro 直接读取当前快照的清单列表和有效条目，解析继承的数据序列号，再按字段编号读取完整 Parquet 文件。删除文件仅含有序的 `file_path`、`pos`，所有引用均指向存续的数据文件。所有路径需为表目录下规范的本地文件 URI。[输入范围](scripts/model.py)包括最多 8 个数据文件、8 个删除文件、共 64 行原始数据和 64 条删除记录。每个调度到的文件对应一个任务，页长为 0 至 64。
 
 [采集探针](scripts/reader.py)在同一次 `to_arrow()` 调用中记录 `plan_files` 与 `_read_all_delete_files` 的返回值，然后关闭探针，重跑并核对行多重集。首页由 Arrow 排序和切片产生。[独立的 DuckDB 连接](scripts/capture.py)在指定快照上分别查询完整结果及带排序和行数限制的页面。采集器先按完整 URI 配对，再用相对路径去掉临时目录前缀。执行前后的快照内容也必须一致。采集会保存存在违例的记录，发布验收时用 `verify.py` 获取判定。
 
@@ -102,6 +122,6 @@ python3 -S scripts/compare.py "$out/post/scan.json" "$out/pushed/scan.json"
 - `Valid.needs_provider` 证明应删除的命中行在本文件任务没有关联任何删除文件时，必须由另一任务提供对应删除信息。本例同时通过缺失的任务和返回的已删除行证伪。
 - `Valid.compare` 证明相同逻辑输入在两次有效读取中有相同的结果多重集和有序页面，无论文件条件放在哪里。
 
-内核核验的是有限的类型化记录。原文件字节、路径归一化、版本、快照 ID、采集完整性与探针准确性仍依赖外部实现。证明限单个无分区快照和上述查询族，未覆盖等值删除、分区或模式演化、删除向量及并发提交。
+内核核验的是有限的类型化记录。原文件字节、路径归一化、版本、快照 ID、采集完整性与探针准确性仍依赖外部实现。此分页模式的证明限单个无分区快照和上述查询族，未覆盖等值删除、分区或模式演化、删除向量及并发提交。
 
 运行 `./scripts/check.sh` 检查公理依赖、重放 Lean 声明并运行离线测试。`./scripts/check.sh --live` 另做逐字节重采集、自定义表测试和五项扫描，其中一项用页长 0 演示首页无法暴露的扫描错误。

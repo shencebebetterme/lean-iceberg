@@ -5,3 +5,5 @@ duckdb==2.0.0
 duckdb-extension-iceberg==2.0.0
 duckdb-extension-avro==2.0.0
 duckdb-extension-httpfs==2.0.0
+duckdb-extension-tpch==2.0.0
+SQLAlchemy==2.1.10

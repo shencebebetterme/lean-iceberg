@@ -1,5 +1,20 @@
 import Lean
 import Iceberg
+import Iceberg.Upgrade
+
+#print axioms Iceberg.Positions.walk_eq
+#print axioms Iceberg.Upgrade.sound
+#print axioms Iceberg.Upgrade.complete
+#print axioms Iceberg.Upgrade.Valid.identify
+#print axioms Iceberg.Upgrade.Valid.frequency
+#print axioms Iceberg.Upgrade.Valid.compare
+#print axioms Iceberg.Upgrade.mismatch
+#print axioms Iceberg.Upgrade.suppressed_sound
+#print axioms Iceberg.Upgrade.conservation
+#print axioms Iceberg.Upgrade.missed_deletes
+#print axioms Iceberg.Upgrade.digits_pack
+#print axioms Iceberg.Upgrade.unpack_block
+#print axioms Iceberg.Upgrade.decodeCell_encode
 
 #print axioms Iceberg.sound
 #print axioms Iceberg.complete

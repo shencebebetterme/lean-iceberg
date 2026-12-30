@@ -8,8 +8,10 @@ fi
 export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
 lake --wfail build
 lake env lean -DwarningAsError=true tests/Audit.lean
-lake env leanchecker --verbose Iceberg
+lake env leanchecker --verbose Iceberg Iceberg.Positions Iceberg.Upgrade
 python3 -S scripts/test_offline.py -v
+python3 -S scripts/test_upgrade.py -v
 if [[ ${1:-} == "--live" ]]; then
     "${PYTHON:-.venv/bin/python}" scripts/test_live.py -v
+    "${PYTHON:-.venv/bin/python}" scripts/test_upgrade_live.py -v
 fi

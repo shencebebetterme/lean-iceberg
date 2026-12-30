@@ -4,6 +4,30 @@ Check whether a filtered Apache Iceberg v2 scan brings back a deleted row.
 
 [中文](README.zh-CN.md) · [Lean proof](Iceberg.lean) · [Replay a pair](#replay-a-pair) · [Capture a table](#capture-a-table) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
 
+## Accept an upgrade on ordinary tables
+
+The [external table guide](UPGRADE.md) covers explicit snapshots, PyIceberg,
+DuckDB and third-party results. Use business columns directly, including nulls,
+identity partitions, position deletes and projections. No audit columns are
+required. In the [retail recording](upgrades/retail), a historical reader
+returns 80 rows instead of 78. Both extra orders match legitimate duplicates.
+The [Lean proof](Iceberg/Upgrade.lean) checks each tuple's multiplicity and
+proves the faulty result equals the query with all deletes omitted.
+
+```sh
+lake build
+s=upgrades/retail
+python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/duckdb.json"
+# The historical candidate is rejected with exit 1.
+python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/candidate.json"
+```
+
+Live tests also commit 6,005 generated line items through PyIceberg's SQL
+catalog and exercise the 65,536-row physical input boundary. For exact physical
+row identity and ordered pages, the instrumented profile follows below.
+
+## Diagnose ordered pages with audit columns
+
 > **Both pages contain 8, 8. Pushing the same filter into PyIceberg 0.10.0 brings back position 2 and displaces position 4.**
 
 The query selects `amount >= 7 AND file_id >= 1` from one snapshot. Sort by
@@ -126,7 +150,7 @@ meta=$(.venv/bin/python scripts/fixture.py "$out/table")
 python3 -S scripts/compare.py "$out/post/scan.json" "$out/pushed/scan.json"
 ```
 
-For your own trusted local test table, supply a metadata file under
+For an instrumented pagination test table, supply a metadata file under
 `<table>/metadata/`. Use unpartitioned v2, schema and spec ID 0,
 one schema with required int64 `file_id` (field 1), required int64
 `ordinal` (field 2) and nullable int64 `amount` (field 3).
@@ -168,7 +192,7 @@ which compares unordered scans with multiplicity and ordered pages exactly.
 
 The kernel operates on a finite typed trace. File bytes, path resolution,
 reader versions, snapshot ID, completeness of the inventory and accuracy
-of the probes remain external. The proof covers one unpartitioned snapshot
+of the probes remain external. The pagination proof covers one unpartitioned snapshot
 and this query family. It excludes equality deletes, partition or schema
 evolution, deletion vectors and concurrent commits.
 

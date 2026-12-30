@@ -1,0 +1,30 @@
+{
+  "snapshotId": 202,
+  "columns": [
+    "sku",
+    "quantity",
+    "shipped"
+  ],
+  "predicates": [
+    {
+      "column": "region",
+      "op": "eq",
+      "value": "west"
+    },
+    {
+      "column": "store_id",
+      "op": "ge",
+      "value": 20
+    },
+    {
+      "column": "quantity",
+      "op": "ge",
+      "value": 2
+    },
+    {
+      "column": "shipped",
+      "op": "notNull",
+      "value": null
+    }
+  ]
+}

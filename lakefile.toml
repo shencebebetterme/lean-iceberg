@@ -7,3 +7,4 @@ warningAsError = true
 
 [[lean_lib]]
 name = "Iceberg"
+globs = ["Iceberg", "Iceberg.+"]

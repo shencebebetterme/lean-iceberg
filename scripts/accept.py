@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 
 from upgrade_format import (
-    DECIMAL, MAX_BYTES, parse, typed, validate_result, validate_snapshot,
+    DECIMAL, EQUALITY, MAX_BYTES, parse, typed, validate_result, validate_snapshot,
 )
 from verify import ROOT, _read, require
 
@@ -20,7 +20,7 @@ MAX_CERTIFICATE = 32 << 20
 COMPARE = dict(eq=operator.eq, lt=operator.lt, le=operator.le, gt=operator.gt, ge=operator.ge)
 
 
-def reference(doc, types):
+def reference(doc, types, *, origins=None):
     """Evaluate ordinary Python values at physical positions. No engine masks or file stats."""
     inv, q = doc["inventory"], doc["query"]
     select = [list(types).index(name) for name in q["columns"]]
@@ -46,15 +46,25 @@ def reference(doc, types):
             f = inv["files"][index]
             if f["seq"] <= d["seq"] and f["partition"] == d["partition"]:
                 masked.add((index, pos))
+    # This reference uses hash sets and explicit physical ordinals. Lean
+    # separately resolves each field ID and scans every applicable key.
+    indexes = {c["id"]: i for i, c in enumerate(inv["columns"])}
+    rules = [(d, [indexes[k] for k in d["equalityIds"]], set(map(tuple, d["rows"])))
+             for d in inv.get("equalityDeletes", [])]
     answer, hidden = Counter(), defaultdict(list)
     for index, f in enumerate(inv["files"]):
+        local = [(ids, keys) for d, ids, keys in rules if f["seq"] < d["seq"] and
+                 (not d["partition"] or
+                  (d["specId"] == inv["specId"] and d["partition"] == f["partition"]))]
         for pos, row in enumerate(f["rows"]):
             if accepts(row):
                 y = tuple(row[i] for i in select)
-                if (index, pos) in masked:
+                if (index, pos) in masked or any(tuple(row[j] for j in ids) in keys for ids, keys in local):
                     hidden[y].append([index, pos])
                 else:
                     answer[y] += 1
+                    if origins is not None:
+                        origins[y].append([index, pos])
     return answer, hidden
 
 
@@ -96,6 +106,7 @@ class Encoding:
         names = list(types)
         self.types = types
         self.names, self.select, self.part = names, q["columns"], inv["partitionBy"]
+        self.by_id = {c["id"]: c["name"] for c in inv["columns"]}
         strings = set()
 
         def collect(columns, row):
@@ -108,6 +119,11 @@ class Encoding:
                 collect(names, row)
         for f in inv["files"] + inv["deletes"]:
             collect(self.part, f["partition"])
+        for d in inv.get("equalityDeletes", []):
+            if d["partition"]:
+                collect(self.part, d["partition"])
+            for key in d["rows"]:
+                collect([self.by_id[i] for i in d["equalityIds"]], key)
         for p in q["predicates"]:
             collect([p["column"]], [p["value"]])
         for result in results:
@@ -137,7 +153,9 @@ class Encoding:
         inv, q = doc["inventory"], doc["query"]
 
         def partition(node):
-            return f'⟨{inv["specId"]}, {literal(self.row(self.part, node["partition"]))}⟩'
+            by = self.part if node["partition"] else []
+            spec = node.get("specId", inv["specId"])
+            return f'⟨{spec}, {literal(self.row(by, node["partition"]))}⟩'
 
         def term(pred):
             column = self.names.index(pred["column"])
@@ -153,6 +171,24 @@ class Encoding:
         positions = [(j, pos, d) for d in inv["deletes"] for j, pos in d["targets"]]
         positions.sort(key=lambda x: x[:2])
         deletes = seq(f'⟨{j}, {pos}, {d["seq"]}, {partition(d)}⟩' for j, pos, d in positions)
+        if doc["format"] == EQUALITY:
+            def equality(d):
+                ids = seq(map(str, d["equalityIds"]))
+                keys = self.table([self.by_id[i] for i in d["equalityIds"]], d["rows"])
+                return f'⟨{d["seq"]}, {partition(d)}, {ids}, {keys}⟩'
+
+            return f"""def inventory : Mixed where
+  base := ⟨⟨{select}, {tests}⟩, {files}, {deletes}⟩
+  fields := {seq(map(str, self.by_id))}
+  equality := {seq(map(equality, inv["equalityDeletes"]))}
+
+def sample : Snapshot := inventory.snapshot
+
+theorem layout : inventory.Layout := by decide +kernel
+theorem exactCounts (observed : List Row) :
+    check sample observed = true ↔ ∀ y, observed.count y = (inventory.origins y).length :=
+  Mixed.criterion layout.1 observed
+"""
         return f"""def sample : Snapshot where
   query := ⟨{select}, {tests}⟩
   files := {files}
@@ -166,16 +202,38 @@ def issue(doc, results):
     for result in results:
         validate_result(result, doc, types)
     enc = Encoding(doc, results, types)
-    answer, hidden = reference(doc, types)
+    origins = defaultdict(list) if doc["format"] == EQUALITY else None
+    answer, hidden = reference(doc, types, origins=origins)
+    count_rewrite = "← scan_eq, ← hiddenKeys_eq"
+    size_rewrite = "← scan_eq"
+    verify_rows = "decide +kernel"
+    projection = enc.snapshot(doc)
+    if origins is not None:
+        # Reconstruct source order from the independent hash-set evaluation.
+        # Check it once in Lean, then reuse the equality for every reader.
+        by_position = sorted((pos, row) for row, positions in origins.items() for pos in positions)
+        expected = enc.table(enc.select, [row for _, row in by_position])
+        projection += f"""
+def expected : List Row := {expected}
+
+theorem answerEq : sample.answer = expected := by
+  have direct : (inventory.scan == expected) = true := by decide +kernel
+  exact (Mixed.scan_eq layout.1).symm.trans (beq_iff_eq.mp direct)
+theorem hiddenEq (y : Row) : suppressed sample y = inventory.hiddenKeys y :=
+  (Mixed.hiddenKeys_eq layout.1 y).symm
+"""
+        count_rewrite = "answerEq, hiddenEq"
+        size_rewrite = "answerEq"
+        verify_rows = "unfold check; rw [scan_eq, answerEq]; decide +kernel"
     engines = []
     source = f"""open Iceberg.Upgrade
 set_option maxRecDepth 65536
 set_option maxHeartbeats 96000000
 namespace Replay
 
-{enc.snapshot(doc)}
+{projection}
 theorem expectedSize : sample.answer.length = {answer.total()} := by
-  rw [← scan_eq]
+  rw [{size_rewrite}]
   decide +kernel
 """
     # Emit every measured order independently, even if two engines return identical bytes.
@@ -188,7 +246,7 @@ theorem expectedSize : sample.answer.length = {answer.total()} := by
         witness = None
         if actual == answer:
             source += f"""
-theorem checked{i} : check sample observed{i} = true := by decide +kernel
+theorem checked{i} : check sample observed{i} = true := by {verify_rows}
 theorem result{i} : Valid sample observed{i} := sound checked{i}
 theorem observedSize{i} : observed{i}.length = {len(rows)} :=
   (List.Perm.length_eq result{i}).trans expectedSize
@@ -197,11 +255,17 @@ theorem frequency{i} (y : Row) : observed{i}.count y = multiplicity sample y := 
             if passing:
                 j = passing[0]
                 source += f"theorem agree{i} : observed{j}.Perm observed{i} := result{j}.compare result{i}\n"
+            if origins is not None:
+                source += f"""theorem physicalCount{i} (y : Row) :
+    observed{i}.count y = (inventory.origins y).length := (exactCounts _).mp checked{i} y
+"""
             passing.append(i)
         else:
             # Prefer a row with a matching suppressed physical occurrence.
             keys = [key for key in dict.fromkeys([*answer, *actual]) if answer[key] != actual[key]]
             key = next((x for x in keys if hidden.get(x)), keys[0])
+            if origins is not None:
+                key = max(keys, key=lambda x: abs(answer[x] - actual[x]))
             locations = hidden.get(key, [])[:8]
             witness = dict(row=list(key), expected=answer[key], observed=actual[key],
                            suppressedPositions=locations)
@@ -212,7 +276,7 @@ theorem observedSize{i} : observed{i}.length = {len(rows)} := by decide +kernel
 theorem counts{i} :
     observed{i}.count key{i} = {actual[key]} ∧ sample.answer.count key{i} = {answer[key]} ∧
     (suppressed sample key{i}).take 8 = {pos} := by
-  rw [← scan_eq, ← hiddenKeys_eq]
+  rw [{count_rewrite}]
   decide +kernel
 theorem refuted{i} : ¬ Valid sample observed{i} := by
   apply mismatch (y := key{i})
@@ -220,6 +284,25 @@ theorem refuted{i} : ¬ Valid sample observed{i} := by
   decide
 theorem rejected{i} : check sample observed{i} = false :=
   Bool.eq_false_iff.mpr fun ok => refuted{i} (sound ok)
+"""
+            if origins is not None:
+                kept = origins[key][:8]
+                witness["survivingPositions"] = kept
+                live = seq(f"({j}, {k})" for j, k in kept)
+                source += f"""
+theorem surviving{i} : (inventory.origins key{i}).take 8 = {live} := by decide +kernel
+theorem survivingSound{i} {{id offset : Nat}} (h : (id, offset) ∈ {live}) :
+    ∃ f ∈ inventory.base.files, ∃ r, f.id = id ∧ f.rows[offset]? = some r ∧
+      inventory.base.query.accepts r = true ∧ ¬ inventory.Hidden f r offset ∧
+      inventory.base.query.view r = key{i} := by
+  rw [← surviving{i}] at h
+  exact Mixed.origins_sound (List.mem_of_mem_take h)
+theorem suppressedSound{i} {{id offset : Nat}} (h : (id, offset) ∈ {pos}) :
+    ∃ f ∈ inventory.base.files, ∃ r, f.id = id ∧ f.rows[offset]? = some r ∧
+      inventory.base.query.accepts r = true ∧ inventory.Hidden f r offset ∧
+      inventory.base.query.view r = key{i} := by
+  rw [← counts{i}.2.2] at h
+  exact Mixed.suppressed_sound layout.1 (List.mem_of_mem_take h)
 """
             if locations and actual == answer + Counter({x: len(v) for x, v in hidden.items()}):
                 source += f"""
@@ -243,7 +326,8 @@ def replay(inputs, candidate=None):
     doc, *results = map(parse, inputs)
     report, body = issue(doc, results)
     binding = "".join(f"-- input-{i}-sha256 {sha256(raw).hexdigest()}\n" for i, raw in enumerate(inputs))
-    source = ("import Iceberg.Upgrade\n" + binding + body).encode()
+    module = "Iceberg.Equality" if doc["format"] == EQUALITY else "Iceberg.Upgrade"
+    source = (f"import {module}\n" + binding + body).encode()
     require(len(source) <= MAX_CERTIFICATE, "proof too large")
     if candidate is not None:
         require(candidate == source, "certificate mismatch")

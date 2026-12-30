@@ -1,6 +1,6 @@
 # Lean Iceberg
 
-Check whether a filtered Apache Iceberg v2 scan brings back a deleted row.
+Check whether an Apache Iceberg v2 reader drops live rows or brings back deleted rows.
 
 [中文](README.zh-CN.md) · [Lean proof](Iceberg.lean) · [Replay a pair](#replay-a-pair) · [Capture a table](#capture-a-table) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
 
@@ -8,7 +8,7 @@ Check whether a filtered Apache Iceberg v2 scan brings back a deleted row.
 
 The [external table guide](UPGRADE.md) covers explicit snapshots, PyIceberg,
 DuckDB and third-party results. Use business columns directly, including nulls,
-identity partitions, position deletes and projections. No audit columns are
+identity partitions, position and equality deletes, and projections. No audit columns are
 required. In the [retail recording](upgrades/retail), a historical reader
 returns 80 rows instead of 78. Both extra orders match legitimate duplicates.
 The [Lean proof](Iceberg/Upgrade.lean) checks each tuple's multiplicity and
@@ -21,6 +21,12 @@ python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/duckdb.j
 # The historical candidate is rejected with exit 1.
 python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/candidate.json"
 ```
+
+The [equality-delete case](EQUALITY.md) checks a nullable composite key,
+a rewritten data file and overlapping position deletes. DuckDB 2.0.0 and Spark
+3.5.8 with Iceberg 1.10.2 return 18 rows. DuckDB 1.5.2 returns 12 and loses
+both copies of an east order. The [Lean proof](Iceberg/Equality.lean)
+verifies why both source offsets must survive.
 
 Live tests also commit 6,005 generated line items through PyIceberg's SQL
 catalog and exercise the 65,536-row physical input boundary. For exact physical

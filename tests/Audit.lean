@@ -1,6 +1,19 @@
 import Lean
 import Iceberg
 import Iceberg.Upgrade
+import Iceberg.Equality
+
+#print axioms Iceberg.Upgrade.keyTest_iff
+#print axioms Iceberg.Upgrade.null_matches
+#print axioms Iceberg.Upgrade.EqualityDelete.test_iff
+#print axioms Iceberg.Upgrade.EqualityDelete.protects_newer
+#print axioms Iceberg.Upgrade.EqualityDelete.protects_other_partition
+#print axioms Iceberg.Upgrade.Mixed.masked_iff
+#print axioms Iceberg.Upgrade.Mixed.scan_eq
+#print axioms Iceberg.Upgrade.Mixed.hiddenKeys_eq
+#print axioms Iceberg.Upgrade.Mixed.origins_sound
+#print axioms Iceberg.Upgrade.Mixed.suppressed_sound
+#print axioms Iceberg.Upgrade.Mixed.criterion
 
 #print axioms Iceberg.Positions.walk_eq
 #print axioms Iceberg.Upgrade.sound

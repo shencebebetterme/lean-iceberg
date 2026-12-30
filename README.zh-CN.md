@@ -1,13 +1,13 @@
-# Lean Iceberg · 位置删除验证
+# Lean Iceberg · 位置删除与等值删除验证
 
-核验 Apache Iceberg v2 的过滤结果，定位重新出现在结果中的已删除行。
+核验 Apache Iceberg v2 的过滤结果，定位正常行丢失和已删除行重新出现的问题。
 
 [English](README.md) · [Lean 证明](Iceberg.lean) · [离线复验](#离线复验) · [重新采集](#重新采集) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
 
 ## 普通表的引擎升级验收
 
 [外部表接入手册](UPGRADE.zh-CN.md)介绍如何在固定快照上比较 PyIceberg、DuckDB 和第三方引擎。
-直接使用业务列，支持 identity 分区、位置删除、空值、谓词和投影。无需增加人工行号。
+直接使用业务列，支持 identity 分区、位置删除、等值删除、空值、谓词和投影。无需增加人工行号。
 [零售记录](upgrades/retail)中，旧版引擎返回 80 行，正确结果为 78 行，两条额外的订单与正常订单完全相同。
 [Lean 证明](Iceberg/Upgrade.lean)核对每种元组的出现次数，还能证明此处的故障结果等同于完全忽略删除文件后的查询结果。
 
@@ -18,6 +18,8 @@ python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/duckdb.j
 # 历史版本应被拒绝，退出码 1
 python3 -S scripts/accept.py "$s/snapshot.json" "$s/pyiceberg.json" "$s/candidate.json"
 ```
+
+[等值删除案例](EQUALITY.zh-CN.md)覆盖可空复合键、文件重写和位置删除重叠。DuckDB 2.0.0 与使用 Iceberg 1.10.2 的 Spark 3.5.8 都返回 18 行，DuckDB 1.5.2 只返回 12 行，其中一笔东部订单的两个副本都丢失了。[Lean 证明](Iceberg/Equality.lean)核验了两处物理来源均应保留。
 
 实时测试还通过真实 PyIceberg 目录提交 6,005 行订单明细，并覆盖 65,536 行的物理输入边界。
 需要精确核对物理行身份及有序分页时，可使用下方带审计列的原有模式。

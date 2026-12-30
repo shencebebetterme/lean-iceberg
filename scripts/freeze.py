@@ -12,8 +12,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from upgrade_format import (
-    DECIMAL, MAX_DELETES, MAX_FILES, MAX_PHYSICAL, SNAPSHOT, digest, query_shape, read,
-    relative, validate_columns, validate_snapshot, wire,
+    DECIMAL, EQUALITY, MAX_DELETES, MAX_FILES, MAX_PHYSICAL, SNAPSHOT, digest, key_fields,
+    query_shape, read, relative, validate_columns, validate_snapshot, wire,
 )
 from verify import array, integer, require
 
@@ -52,6 +52,13 @@ def avro(path, limit):
         for r in contents:
             require(len(rows) < limit, "too many manifest records")
             rows.append(r)
+        if any(r.get("status") in (0, 1) and r["data_file"]["content"] == 2 for r in rows):
+            data, = [x for x in contents.writer_schema["fields"] if x["name"] == "data_file"]
+            ids, = [x for x in data["type"]["fields"] if x["name"] == "equality_ids"]
+            elem, = [x for x in ids["type"] if x != "null"]
+            require(data["field-id"] == 2 and ids["field-id"] == 135 and elem["element-id"] == 136 and
+                    elem["type"] == "array" and elem["items"] == "int",
+                    "expected v2 equality_ids (field 135, list<136: int>)")
         return contents.metadata, rows
 
 
@@ -66,21 +73,35 @@ def columns_in(schema):
     return {f["name"]: f for f in lookup.values()}
 
 
-def selected_columns(table, snap, q):
+def partition_specs(table):
+    """One data spec, optionally joined by a global equality-delete spec."""
+    specs = array(table["partition-specs"], 1, 2)
+    lookup = {integer(s["spec-id"], 0, 2**31-1): s for s in specs}
+    primary = integer(table["default-spec-id"], 0, 2**31-1)
+    require(len(lookup) == len(specs) and primary in lookup, "ambiguous partition spec")
+    spec = lookup[primary]
+    require(all(p["transform"] == "identity" for p in spec["fields"]),
+            "only identity partitions supported")
+    if len(specs) == 2:
+        other, = [s for s in specs if s["spec-id"] != primary]
+        require(spec["fields"] and other["fields"] == [],
+                "only a global equality-delete spec may accompany the data spec")
+    return spec, lookup
+
+
+def selected_columns(table, snap, q, key_ids=()):
     sid = integer(snap.get("schema-id", table["current-schema-id"]))
     schema, = [s for s in table["schemas"] if s["schema-id"] == sid]
     now, = [s for s in table["schemas"] if s["schema-id"] == table["current-schema-id"]]
     cols, current = columns_in(schema), columns_in(now)
     names = {f["id"]: f["name"] for f in cols.values()}
-    spec, = table["partition-specs"]
-    require(integer(spec["spec-id"]) == integer(table["default-spec-id"]),
-            "expected a stable partition spec")
-    require(all(p["transform"] == "identity" for p in spec["fields"]),
-            "only identity partitions supported")
+    spec, _ = partition_specs(table)
     by = [names[p["source-id"]] for p in spec["fields"]]
     needed = set(q["columns"]) | set(by) | {p["column"] for p in q["predicates"]}
+    require(set(key_ids) <= names.keys(), "unknown, dropped or nested equality field ID")
+    needed.update(names[i] for i in key_ids)
     fields = [f for key, f in cols.items() if key in needed]
-    validate_columns(fields, by, q)
+    validate_columns(fields, by, q, key_ids)
     require(all(current[f["name"]] == f for f in fields), "selected columns changed since snapshot")
     return sid, spec, fields, by
 
@@ -165,14 +186,15 @@ def freeze(metadata, q):
     require(len(selected) == 1, "snapshot ID is absent or ambiguous")
     snap = selected[0]
     sequence = integer(snap["sequence-number"], 0, integer(table["last-sequence-number"]))
-    schema_id, spec, columns, by = selected_columns(table, snap, q)
-    types = {c["name"]: c["type"] for c in columns}
+    spec, specs = partition_specs(table)
     path = local_uri(snap["manifest-list"])
     listing = register(path)
     list_header, manifests = avro(path, MAX_FILES)
     require(list_header["snapshot-id"] == str(sid) and list_header["sequence-number"] == str(sequence),
             "manifest list is for a different snapshot")
     files, deletes, entries = {}, {}, []
+    equality, pending, schemas = [], [], []
+    key_ids = set()
     physical_rows = delete_rows = 0
     for index, m in enumerate(manifests):
         path = local_uri(m["manifest_path"])
@@ -181,11 +203,11 @@ def freeze(metadata, q):
         label = ("data", "deletes")[integer(m["content"], 0, 1)]
         require(header["content"] == label, "manifest content mismatch")
         seq = integer(m["sequence_number"], 0, sequence)
-        require(m["partition_spec_id"] == spec["spec-id"] and
-                header["partition-spec-id"] == str(spec["spec-id"]) and
-                json.loads(header["partition-spec"]) == spec["fields"], "unsupported partition evolution")
-        manifest_cols = columns_in(json.loads(header["schema"]))
-        require(all(manifest_cols[c["name"]] == c for c in columns), "selected manifest schema changed")
+        spec_id = integer(m["partition_spec_id"], 0, 2**31-1)
+        require(spec_id in specs and header["partition-spec-id"] == str(spec_id) and
+                json.loads(header["partition-spec"]) == specs[spec_id]["fields"],
+                "manifest partition spec does not match metadata")
+        schemas.append(columns_in(json.loads(header["schema"])))
         statuses = [integer(r["status"], 0, 2) for r in records]
         for status, field in enumerate(("existing_files_count", "added_files_count", "deleted_files_count")):
             if m.get(field) is not None:
@@ -201,28 +223,54 @@ def freeze(metadata, q):
                 data_seq = seq
             integer(data_seq, 0, seq)
             f = entry["data_file"]
-            require(integer(f["content"]) == m["content"] and f["file_format"] == "PARQUET",
-                    "only data and position deletes in Parquet are supported")
-            require(not f.get("key_metadata") and not f.get("equality_ids"),
-                    "unsupported encryption or equality deletes")
+            kind = integer(f["content"], 0, 2)
+            require((kind == 0) == (label == "data") and f["file_format"] == "PARQUET",
+                    "inconsistent manifest content or unsupported non-Parquet file")
+            require(f.get("key_metadata") is None, "encrypted files are unsupported")
+            require(spec_id == spec["spec-id"] or kind == 2,
+                    "data and position deletes must share one stable partition spec")
+            if kind == 2:
+                key_ids.update(key_fields(f["equality_ids"]))
+                require(f.get("referenced_data_file") is None, "unexpected equality delete reference")
+            else:
+                require(f.get("equality_ids") is None, "unexpected equality IDs on other file")
             uri = f["file_path"]
             path = local_uri(uri)
             name = register(path, f["file_size_in_bytes"])
-            row = dict(path=name, seq=data_seq, manifest=index,
-                       partition=partition_values(f["partition"], spec, by, types))
+            row = dict(path=name, seq=data_seq, manifest=index)
             count = integer(f["record_count"])
             if label == "data":
                 physical_rows += count
                 require(physical_rows <= MAX_PHYSICAL, "physical row budget exceeded")
-                files[uri] = dict(**row, rows=physical(path, columns, count))
             else:
                 delete_rows += count
-                require(delete_rows <= MAX_DELETES, "position-delete budget exceeded")
-                targets = physical(path, DELETE_COLUMNS, count)
-                require(targets == sorted(targets), "unsorted position delete file")
-                ref = f.get("referenced_data_file")
-                require(ref is None or all(t[0] == ref for t in targets), "inconsistent delete reference")
-                deletes[uri] = dict(**row, targets=targets)
+                require(delete_rows <= MAX_DELETES, "delete budget exceeded")
+            pending.append((f, path, row, spec_id, count))
+            require(len(pending) <= MAX_FILES * 2, "too many live files")
+
+    # A delete manifest may appear after the data files whose hidden columns
+    # must be read. Resolve every key dependency before opening any Parquet.
+    schema_id, spec, columns, by = selected_columns(table, snap, q, key_ids)
+    types = {c["name"]: c["type"] for c in columns}
+    by_id = {c["id"]: c for c in columns}
+    for manifest_cols in schemas:
+        require(all(manifest_cols.get(c["name"]) == c for c in columns), "selected manifest schema changed")
+    for f, path, row, spec_id, count in pending:
+        partition_by = by if spec_id == spec["spec-id"] else []
+        row["partition"] = partition_values(f["partition"], specs[spec_id], partition_by, types)
+        uri = f["file_path"]
+        if f["content"] == 0:
+            files[uri] = dict(**row, rows=physical(path, columns, count))
+        elif f["content"] == 1:
+            targets = physical(path, DELETE_COLUMNS, count)
+            require(targets == sorted(targets), "unsorted position delete file")
+            ref = f.get("referenced_data_file")
+            require(ref is None or all(t[0] == ref for t in targets), "inconsistent delete reference")
+            deletes[uri] = dict(**row, targets=targets)
+        else:
+            ids = f["equality_ids"]
+            keys = physical(path, [by_id[i] for i in ids], count)
+            equality.append(dict(**row, specId=spec_id, equalityIds=ids, rows=keys))
     order = sorted(files, key=lambda k: files[k]["path"])
     ids = {uri: i for i, uri in enumerate(order)}
     for f in deletes.values():
@@ -233,9 +281,11 @@ def freeze(metadata, q):
                specId=spec["spec-id"], columns=columns, partitionBy=by, manifests=entries,
                files=[files[k] for k in order], deletes=sorted(deletes.values(), key=lambda x: x["path"]),
                artifacts=[artifacts[k] for k in sorted(artifacts)])
+    if equality:
+        inv["equalityDeletes"] = sorted(equality, key=lambda x: x["path"])
     binding = dict(tableUuid=table["table-uuid"], snapshotId=sid, metadataSha256=artifacts[origin]["sha256"],
                    querySha256=digest(q), inventorySha256=digest(inv))
-    doc = dict(format=SNAPSHOT, query=q, inventory=inv, binding=binding)
+    doc = dict(format=EQUALITY if equality else SNAPSHOT, query=q, inventory=inv, binding=binding)
     validate_snapshot(doc)
     assert_unchanged(root, doc)
     return doc

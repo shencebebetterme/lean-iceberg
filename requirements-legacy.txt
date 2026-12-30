@@ -1,3 +1,7 @@
 pyiceberg[pyarrow]==0.10.0
 pyarrow==27.0.0
 pyiceberg-core==0.6.0
+duckdb==1.5.2
+duckdb-extension-avro==1.5.2
+duckdb-extension-httpfs==1.5.2
+duckdb-extension-iceberg==1.5.2

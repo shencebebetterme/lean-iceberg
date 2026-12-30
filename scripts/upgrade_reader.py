@@ -37,4 +37,17 @@ def collect(metadata, q, types, binding):
 
 
 if __name__ == "__main__":
-    print(json.dumps(collect(Path(sys.argv[1]), **json.load(sys.stdin)), allow_nan=False))
+    request = json.load(sys.stdin)
+    has_equality = request.pop("hasEquality", False)
+    try:
+        result = collect(Path(sys.argv[1]), **request)
+    except (ValueError, NotImplementedError) as exc:
+        if not has_equality or "support equality deletes" not in str(exc):
+            raise
+        result = None
+    # A pruned query may never visit the unsupported delete manifest.
+    if result is None or (has_equality and pyiceberg.__version__ in ("0.10.0", "0.12.0")):
+        print(json.dumps(dict(engine="pyiceberg", version=pyiceberg.__version__,
+                              reason="equality-deletes-unsupported")))
+        raise SystemExit(3)
+    print(json.dumps(result, allow_nan=False))

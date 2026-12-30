@@ -13,11 +13,13 @@ from uuid import UUID
 from verify import _invalid_number, _object, _read, array, fields, integer, require
 
 SNAPSHOT = "iceberg-snapshot-v1"
+EQUALITY = "iceberg-snapshot-v2"
 RESULT = "iceberg-result-v1"
 MAX_PHYSICAL = 65536
 MAX_ROWS = MAX_PHYSICAL * 2
 MAX_CELLS = 262144
 MAX_DELETES = 8192
+MAX_EQUALITY_WORK = 1 << 20
 MAX_FILES = 512
 MAX_COLUMNS = 16
 MAX_BYTES = 64 << 20
@@ -117,7 +119,7 @@ def query_shape(q):
                 "null literals are reserved for null predicates")
 
 
-def validate_columns(columns, by, q):
+def validate_columns(columns, by, q, key_ids=()):
     lookup, ids = {}, set()
     for c in array(columns, 1, MAX_COLUMNS):
         fields(c, "id", "name", "type", "required")
@@ -135,6 +137,8 @@ def validate_columns(columns, by, q):
     partition = [identifier(name) for name in array(by, 0, MAX_COLUMNS)]
     require(len(set(partition)) == len(partition), "duplicate partition field")
     requested = set(partition) | set(q["columns"]) | {p["column"] for p in q["predicates"]}
+    require(set(key_ids) <= ids, "unknown equality field ID")
+    requested.update(c["name"] for c in columns if c["id"] in key_ids)
     require(requested == set(types), "projection, predicates and partition fields do not match inventory")
     for p in q["predicates"]:
         kind = types[p["column"]]
@@ -151,9 +155,15 @@ def validate_row(r, types):
             scalar(kind, x)
 
 
+def key_fields(ids):
+    ids = [integer(x, 1, 2**31-1) for x in array(ids, 1, MAX_COLUMNS)]
+    require(len(set(ids)) == len(ids), "duplicate equality field ID")
+    return ids
+
+
 def validate_snapshot(doc):
     fields(doc, "format", "binding", "query", "inventory")
-    require(doc["format"] == SNAPSHOT, "wrong snapshot format")
+    require(doc["format"] in (SNAPSHOT, EQUALITY), "wrong snapshot format")
     q, inv, bind = doc["query"], doc["inventory"], doc["binding"]
     query_shape(q)
     fields(bind, "tableUuid", "snapshotId", "metadataSha256", "querySha256", "inventorySha256")
@@ -162,9 +172,16 @@ def validate_snapshot(doc):
     require(integer(bind["snapshotId"]) == q["snapshotId"] and bind["querySha256"] == digest(q),
             "query binding mismatch")
     require(bind["inventorySha256"] == digest(inv), "inventory binding mismatch")
+    extension = ("equalityDeletes",) if doc["format"] == EQUALITY else ()
     fields(inv, "metadata", "manifestList", "sequence", "schemaId", "specId", "columns",
-           "partitionBy", "manifests", "files", "deletes", "artifacts")
-    types = validate_columns(inv["columns"], inv["partitionBy"], q)
+           "partitionBy", "manifests", "files", "deletes", "artifacts", *extension)
+    eq = array(inv["equalityDeletes"], 1, MAX_FILES) if extension else []
+    key_ids = set()
+    for d in eq:
+        fields(d, "path", "manifest", "seq", "partition", "specId", "equalityIds", "rows")
+        key_ids.update(key_fields(d["equalityIds"]))
+    types = validate_columns(inv["columns"], inv["partitionBy"], q, key_ids)
+    by_id = {c["id"]: c for c in inv["columns"]}
     row_types = list(types.values())
     part_types = [types[name] for name in inv["partitionBy"]]
     indexes = [list(types).index(k) for k in inv["partitionBy"]]
@@ -192,17 +209,31 @@ def validate_snapshot(doc):
         integer(m["live"], 0, MAX_FILES)
         integer(m["removed"])
     live = Counter()
-    nr = nd = 0
-    for name in ("files", "deletes"):
+    nr = nd = equality_cells = 0
+    manifest_specs = {}
+    global_specs = set()
+    for name in ("files", "deletes", *extension):
         data = name == "files"
+        equality = name == "equalityDeletes"
         for f in array(inv[name], 0, MAX_FILES):
-            fields(f, "path", "manifest", "seq", "partition", "rows" if data else "targets")
+            if not equality:
+                fields(f, "path", "manifest", "seq", "partition", "rows" if data else "targets")
             used.append(relative(f["path"]))
             m = integer(f["manifest"], 0, len(manifests)-1)
             require(manifests[m]["content"] == ("data" if data else "deletes"), "manifest type mismatch")
             integer(f["seq"], 0, manifests[m]["seq"])
             live[m] += 1
-            validate_row(f["partition"], part_types)
+            spec = integer(f["specId"], 0, 2**31-1) if equality else inv["specId"]
+            require(manifest_specs.setdefault(m, spec) == spec, "multiple specs in one manifest")
+            if spec != inv["specId"]:
+                global_specs.add(spec)
+                require(part_types and f["partition"] == [] and len(global_specs) == 1,
+                        "expected one additional global unpartitioned equality spec")
+            else:
+                validate_row(f["partition"], part_types)
+                require(all(value is not None or not inv["columns"][j]["required"]
+                            for j, value in zip(indexes, f["partition"])),
+                        "null in required partition field")
             if data:
                 rows = array(f["rows"], 0, MAX_PHYSICAL)
                 nr += len(rows)
@@ -210,6 +241,15 @@ def validate_snapshot(doc):
                     validate_row(r, row_types)
                     require(all(r[j] is not None for j in required), "null in required source field")
                     require([r[j] for j in indexes] == f["partition"], "row in wrong partition")
+            elif equality:
+                keys = [by_id[i] for i in f["equalityIds"]]
+                rows = array(f["rows"], 0, MAX_DELETES)
+                nd += len(rows)
+                equality_cells += max(1, len(rows)) * len(keys)
+                for key in rows:
+                    validate_row(key, [field["type"] for field in keys])
+                    require(all(x is not None or not c["required"] for x, c in zip(key, keys)),
+                            "null in required equality field")
             else:
                 targets = array(f["targets"], 0, MAX_DELETES)
                 nd += len(targets)
@@ -219,8 +259,10 @@ def validate_snapshot(doc):
                     integer(pos, 0, len(inv["files"][i]["rows"])-1)
         names = [f["path"] for f in inv[name]]
         require(names == sorted(names), "expected canonical file order")
-    require(nr <= MAX_PHYSICAL and nr * len(types) <= MAX_CELLS and nd <= MAX_DELETES,
-            "snapshot exceeds row, cell or position-delete budget")
+    require(len(eq) + len(inv["deletes"]) <= MAX_FILES and nr <= MAX_PHYSICAL and
+            nr * len(types) <= MAX_CELLS and nd <= MAX_DELETES,
+            "snapshot exceeds file, row, cell or delete budget")
+    require(nr * equality_cells <= MAX_EQUALITY_WORK, "equality comparison budget exceeded")
     require(all(live[i] == m["live"] for i, m in enumerate(manifests)),
             "manifest inventory is incomplete")
     require(len(used) == len(set(used)) and set(used) == set(artifacts),

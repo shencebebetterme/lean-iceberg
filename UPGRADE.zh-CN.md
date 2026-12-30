@@ -1,6 +1,6 @@
 # 验收 Iceberg 读取引擎升级
 
-[English](UPGRADE.md) · [项目首页](README.zh-CN.md) · [快照证明](Iceberg/Upgrade.lean) · [位置扫描](Iceberg/Positions.lean)
+[English](UPGRADE.md) · [项目首页](README.zh-CN.md) · [快照证明](Iceberg/Upgrade.lean) · [位置扫描](Iceberg/Positions.lean) · [等值删除](EQUALITY.zh-CN.md)
 
 指定一个冻结的本地 Iceberg v2 快照、投影列和过滤条件，验证**每个引擎的返回行及其出现次数是否完全正确**。无需添加人工 ID、行号或审计列。结果顺序可以不同。这个流程适合验收读取引擎版本变更、查询优化开关或第三方 SQL 引擎。
 
@@ -38,6 +38,8 @@ test "$rc" -eq 1
 旧版引擎的整个投影结果与取消删除文件后的查询结果一致。多出的两行和正常订单完全相同。证明还指出文件 2 内偏移 2 和 34 的两行本应被删除，且它们的投影恰好匹配多出的值。这两行位于不同的行组。通过 `inventory.files[2].path` 可以取得相对路径。投影丢弃了行身份，不能把某个完全相同的输出副本唯一归因于某条物理记录。
 
 [测试表生成器](scripts/upgrade_fixture.py)只使用普通业务列。位置删除文件同时覆盖更早提交的另一个文件。偏移 2 和仍保留的偏移 3 包含相同的记录。针对当前文件的两条位置删除与数据文件属于同一个提交。[Iceberg 扫描规划规范](https://iceberg.apache.org/spec/#scan-planning)要求数据序列号相等时也应用位置删除。历史问题通过构造的本地表和未经修改的真实引擎版本复现。
+
+同时存在等值删除和位置删除时，请查看[等值删除接入手册](EQUALITY.zh-CN.md)。单独核验 DuckDB 时使用 `--duckdb-only`，对比两个固定版本时使用 `--duckdb-reader`。默认流程要求 PyIceberg 也能读取目标快照。
 
 ## 接入自己的表
 
@@ -81,11 +83,11 @@ test "$rc" -eq 1
 
 `predicates` 的条件全部以 AND 连接，空数组 `[]` 表示不过滤。支持 `eq`、`lt`、`le`、`gt`、`ge`、`isNull` 和 `notNull`。后两种必须使用 JSON null，普通比较遇到空值不会命中。布尔值支持相等和判空。int 与 long 使用 JSON 整数，布尔值使用 JSON 布尔类型，字符串保持原始 UTF-8 内容，日期使用 ISO `YYYY-MM-DD`，定点数用带指定小数位数的字符串，例如 `"0.05"`。避免将大整数经由 JavaScript 浮点数转换，也不要把定点数序列化为浮点数。
 
-使用 `--certify` 时，目录包含 `snapshot.json`、`pyiceberg.json`、`duckdb.json`、可选的 `candidate.json`、`acceptance.lean` 和 `verdict.json`。只有退出码 **0** 且 `verified: true`、`accepted: true` 时全部提交的观测才通过验收。退出码 **1** 表示 Lean 内核已确认反例，**2** 表示采集不完整、输入不支持、文件发生变化、证书不匹配或工具失败。遇到 1 或 2 都应阻止上线。不带 `--certify` 时，退出码 0 只表示采集完成。引擎崩溃或无结果时不可用空数组充当成功返回的零行结果。
+使用默认引擎组合并启用 `--certify` 时，目录包含 `snapshot.json`、`pyiceberg.json`、`duckdb.json`、可选的 `candidate.json`、`acceptance.lean` 和 `verdict.json`。只有退出码 **0** 且 `verified: true`、`accepted: true` 时全部提交的观测才通过验收。退出码 **1** 表示 Lean 内核已确认反例，**2** 表示采集不完整、输入不支持、文件发生变化、证书不匹配或工具失败。遇到 1 或 2 都应阻止上线。不带 `--certify` 时，退出码 0 只表示采集完成。引擎崩溃或无结果时不可用空数组充当成功返回的零行结果。
 
 ## 接入其他引擎
 
-先取得同一张表、同一条查询的冻结记录。使用 `--freeze-only` 时仅运行独立物理扫描，去掉这个选项会同时采集两个内置引擎。
+先取得同一张表、同一条查询的冻结记录。使用 `--freeze-only` 时仅运行独立物理扫描，未指定其他读取模式时，需要两个内置引擎都能完成采集。
 
 ```sh
 .venv/bin/python scripts/upgrade.py --metadata "$meta" --query "$query" \
@@ -113,7 +115,7 @@ def canonical(value):
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 ```
 
-可参考 [PyIceberg 子进程](scripts/upgrade_reader.py)和 [DuckDB 参数绑定](scripts/upgrade.py)。离线命令接受一至八份引擎结果。例如对比 `before.json` 和 `after.json` 两份独立实测输出。
+可参考 [PyIceberg 子进程](scripts/upgrade_reader.py)和 [DuckDB 参数绑定](scripts/duckdb_reader.py)。离线命令接受一至八份引擎结果。例如对比 `before.json` 和 `after.json` 两份独立实测输出。
 
 ```sh
 python3 -S scripts/accept.py "$work/frozen/snapshot.json" before.json after.json \
@@ -137,9 +139,9 @@ Lean 内核验证有限的类型化计算。JSON 和 Parquet 解码、URI 与字
 ## 适用范围
 
 - 可信、不可变的本地 Iceberg v2 元数据、v2 清单及 Parquet 文件。支持表根目录下普通绝对路径、`file:/` 和 `file:///` 路径。远程路径、百分号编码、符号链接和定制的文件 IO 实现均会被拒绝。仅修改元数据中的路径可能破坏删除目标的精确匹配。
-- 单一固定的不分区方案或 identity 分区。位置删除必须指向仍然有效的文件及合法偏移。不支持等值删除、删除向量、加密文件、悬空位置、缺少字段 ID、分区演进或所选字段发生变更。未选中的字段可以使用投影范围以外的类型。
+- 数据和位置删除使用单一固定的不分区方案或 identity 分区。[等值删除](EQUALITY.zh-CN.md)可额外采用一套全局无分区方案。位置删除必须指向仍然有效的文件及合法偏移。不支持删除向量、加密文件、悬空位置、缺少字段 ID、一般分区演进或所选字段发生变更。未选中的字段可以使用投影范围以外的类型。
 - 使用无大小写歧义的顶层 ASCII 标识符。支持 Iceberg 的 int、long、boolean、string、date 和最高精度 38 的定点 decimal。暂不覆盖浮点数、嵌套投影、时间戳、任意 SQL、自定义排序规则、连接、聚合、有序结果或 LIMIT。精确物理行身份和分页请使用[带审计列的原有模式](README.zh-CN.md#重新采集)。
-- 每次复验上限为 65,536 个物理行、262,144 个物理单元格、8,192 个位置删除条目、512 份清单、每份清单 2,048 个条目、每类 512 个有效文件、包含分区和谓词依赖在内的 16 个字段、16 个谓词。每个引擎最多返回 131,072 行、524,288 个单元格。每个 JSON 文件最大 64 MiB，合计最大 128 MiB。内核超时为 900 秒。资源不足时不会给出通过结论。
+- 每次复验上限为 65,536 个物理行、262,144 个物理单元格、两类删除合计 8,192 条、512 份清单、每份清单 2,048 个条目、512 个数据文件和 512 个删除文件、包含分区、等值删除和谓词依赖在内的 16 个字段、16 个谓词。等值删除还受[比较工作量上限](EQUALITY.zh-CN.md#协议和证明边界)约束。每个引擎最多返回 131,072 行、524,288 个单元格。每个 JSON 文件最大 64 MiB，合计最大 128 MiB。内核超时为 900 秒。资源不足时不会给出通过结论。
 
 ## 更大规模的实测
 

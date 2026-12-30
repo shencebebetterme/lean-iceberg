@@ -1,6 +1,6 @@
 # Accept an Iceberg reader upgrade
 
-[中文](UPGRADE.zh-CN.md) · [Project](README.md) · [Snapshot checker](Iceberg/Upgrade.lean) · [Position scan](Iceberg/Positions.lean)
+[中文](UPGRADE.zh-CN.md) · [Project](README.md) · [Snapshot checker](Iceberg/Upgrade.lean) · [Position scan](Iceberg/Positions.lean) · [Equality deletes](EQUALITY.md)
 
 Given a frozen local Iceberg v2 snapshot, a projection and predicates, check that **each engine returned exactly the surviving rows, including their multiplicities**. No synthetic ID, ordinal or audit column is required. Results may arrive in different orders. This is useful when changing a reader version, toggling a scan optimization or testing an independent SQL engine.
 
@@ -38,6 +38,8 @@ The [retail snapshot](upgrades/retail/snapshot.json) contains three Parquet data
 The historical reader returns exactly the projected bag obtained with the deletes removed. Its two extra copies have the same values as legitimate sales. The proof identifies two matching suppressed positions in file 2 at offsets 2 and 34, in different row groups. Look up file 2 in `inventory.files[2].path`. Projection discards row identity, so those positions are possible explanations of the excess. No claim is made about the provenance of one particular identical output copy.
 
 The [fixture writer](scripts/upgrade_fixture.py) uses ordinary business columns. The mixed delete file also targets an older file. Offset 2 has an identical survivor at offset 3. The sequence of the other two deletes equals that of their data file. The [Iceberg scan planning rule](https://iceberg.apache.org/spec/#scan-planning) includes that equality. This is an observed historical failure with unmodified readers and a constructed table.
+
+For mixed equality and position deletes, see the [equality-delete guide](EQUALITY.md). Use `--duckdb-only` for a DuckDB measurement or `--duckdb-reader` with the pinned historical environment for a release comparison. The default workflow blocks on an unavailable PyIceberg reader.
 
 ## Run on a local table
 
@@ -81,11 +83,11 @@ The fixture uses this query.
 
 `predicates` is a conjunction. Use `[]` for an unfiltered scan. Each term supports `eq`, `lt`, `le`, `gt`, `ge`, `isNull` or `notNull`. The last two require JSON null. Ordinary comparisons reject null. Booleans permit equality and null tests. Use JSON integers for int and long, JSON booleans, unmodified UTF-8 strings, ISO `YYYY-MM-DD` dates and exact decimal strings with the specified scale, such as `"0.05"`. Do not round large integers through a JavaScript number or serialize decimals as floats.
 
-With `--certify`, the command writes `snapshot.json`, `pyiceberg.json`, `duckdb.json`, optional `candidate.json`, `acceptance.lean` and `verdict.json`. Only exit **0** with `verified: true` and `accepted: true` clears every supplied observation. Exit **1** records a kernel-verified mismatch. Exit **2** means incomplete measurement, unsupported input, changed bytes, a mismatched certificate or tool failure. Keep the release blocked on 1 or 2. Without `--certify`, exit 0 only records successful capture. No failed or absent engine should be represented by an empty result.
+With `--certify`, the default reader pair writes `snapshot.json`, `pyiceberg.json`, `duckdb.json`, optional `candidate.json`, `acceptance.lean` and `verdict.json`. Only exit **0** with `verified: true` and `accepted: true` clears every supplied observation. Exit **1** records a kernel-verified mismatch. Exit **2** means incomplete measurement, unsupported input, changed bytes, a mismatched certificate or tool failure. Keep the release blocked on 1 or 2. Without `--certify`, exit 0 only records successful capture. No failed or absent engine should be represented by an empty result.
 
 ## Bring another engine
 
-Capture the same table and query first. `--freeze-only` runs just the independent physical reader. Omitting this flag also measures both built-in engines.
+Capture the same table and query first. `--freeze-only` runs just the independent physical reader. Without a reader selection flag the command requires both built-in engines.
 
 ```sh
 .venv/bin/python scripts/upgrade.py --metadata "$meta" --query "$query" \
@@ -113,7 +115,7 @@ def canonical(value):
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
 ```
 
-For a practical adapter pattern, see [the PyIceberg subprocess](scripts/upgrade_reader.py) and [DuckDB parameter binding](scripts/upgrade.py). The offline CLI accepts one to eight result paths. The following commands compare the engine reports `before.json` and `after.json`.
+For a practical adapter pattern, see [the PyIceberg subprocess](scripts/upgrade_reader.py) and [DuckDB parameter binding](scripts/duckdb_reader.py). The offline CLI accepts one to eight result paths. The following commands compare the engine reports `before.json` and `after.json`.
 
 ```sh
 python3 -S scripts/accept.py "$work/frozen/snapshot.json" before.json after.json \
@@ -137,9 +139,9 @@ The Lean kernel checks the typed, finite computation. JSON and Parquet decoding,
 ## Supported envelope
 
 - Local, trusted, immutable Iceberg v2 metadata, v2 manifests and Parquet data. Ordinary absolute paths, `file:/` and `file:///` paths under the table root are supported. Remote or percent-encoded paths, symlinks and custom file-IO implementations fail closed. Rewriting only metadata paths can break delete identity.
-- One fixed unpartitioned or identity partition spec. All position targets must exactly reference live files and valid offsets. Unsupported inputs include equality deletes, deletion vectors, encrypted files, dangling targets, missing field IDs, partition evolution and changes to selected fields. Unselected fields may have types outside the projection envelope.
+- One fixed unpartitioned or identity partition spec for data and position deletes. [Equality deletes](EQUALITY.md) can also use an additional global unpartitioned spec. All position targets must exactly reference live files and valid offsets. Unsupported inputs include deletion vectors, encrypted files, dangling targets, missing field IDs, general partition evolution and changes to selected fields. Unselected fields may have types outside the projection envelope.
 - Top-level, case-unambiguous ASCII identifiers. Supported fields are Iceberg int, long, boolean, string, date and fixed-scale decimal up to precision 38. No floating point, nested projection, timestamps, arbitrary SQL, collation overrides, joins, aggregation, ordering or LIMIT. Use the [instrumented profile](README.md#capture-a-table) for ordered pages and physical identity.
-- Bounded per replay. At most 65,536 physical rows, 262,144 physical cells, 8,192 position-delete entries, 512 manifests with up to 2,048 entries each, 512 live files of each kind, 16 distinct fields including partition and predicate dependencies, and 16 predicates. A reader may return up to 131,072 rows and 524,288 cells. The adapter limits each file to 64 MiB of JSON and the combined inputs to 128 MiB. Kernel timeout is 900 seconds. Resource failures block acceptance.
+- Bounded per replay. At most 65,536 physical rows, 262,144 physical cells, 8,192 position and equality records combined, 512 manifests with up to 2,048 entries each, 512 live data files, 512 live delete files, 16 distinct fields including partition, equality and predicate dependencies, and 16 predicates. Equality comparisons have an additional [work bound](EQUALITY.md#protocol-and-proof-boundary). A reader may return up to 131,072 rows and 524,288 cells. The adapter limits each file to 64 MiB of JSON and the combined inputs to 128 MiB. Kernel timeout is 900 seconds. Resource failures block acceptance.
 
 ## Larger live cases
 

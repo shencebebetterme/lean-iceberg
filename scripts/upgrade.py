@@ -7,59 +7,56 @@ import sys
 
 from freeze import assert_unchanged, freeze
 from upgrade_format import (
-    MAX_BYTES, RESULT, canonical, parse, read, typed, validate_result, validate_snapshot, wire,
+    MAX_BYTES, RESULT, canonical, parse, read, validate_result, validate_snapshot,
 )
 from verify import require
 
 READER = Path(__file__).resolve().with_name("upgrade_reader.py")
 
 
+class Unavailable(ValueError):
+    """A requested reader cannot produce a supported observation for this table."""
+
+
 def run_python(python, metadata, doc, types):
-    request = dict(q=doc["query"], types=types, binding=doc["binding"])
+    request = dict(q=doc["query"], types=types, binding=doc["binding"],
+                   hasEquality=bool(doc["inventory"].get("equalityDeletes")))
     p = subprocess.run([str(python), "-I", str(READER), str(metadata)], input=canonical(request),
                        capture_output=True, timeout=300)
+    if p.returncode == 3:
+        raise Unavailable(dict(status="unavailable", verified=False, binding=doc["binding"], **parse(p.stdout)))
     require(p.returncode == 0, "PyIceberg reader failed: " + p.stderr.decode(errors="replace")[-1600:])
     return parse(p.stdout)
 
 
-def run_duckdb(metadata, doc, types):
-    import duckdb
-    from capture import EXTENSIONS, load_extensions
-
-    config = {"threads": 1, "autoinstall_known_extensions": "false", "autoload_known_extensions": "false"}
-    q = doc["query"]
-    args = [str(metadata), q["snapshotId"]]
-    sql = ("SELECT " + ", ".join('"' + name + '"' for name in q["columns"]) +
-           " FROM iceberg_scan(?, snapshot_from_id = ?)")
-    ops = dict(eq="= ?", lt="< ?", le="<= ?", gt="> ?", ge=">= ?", isNull="IS NULL", notNull="IS NOT NULL")
-    terms = []
-    for p in q["predicates"]:
-        name = p["column"]
-        terms.append('"' + name + '" ' + ops[p["op"]])
-        if p["value"] is not None:
-            args.append(typed(types[name], p["value"]))
-    if terms:
-        sql += " WHERE " + " AND ".join(terms)
-    with duckdb.connect(config=config) as con:
-        load_extensions(con)
-        result = con.execute(sql, args)
-        require([c[0] for c in result.description] == q["columns"], "unexpected DuckDB column mapping")
-        rows = [[wire(v) for v in r] for r in result.fetchall()]
-    return dict(engine="duckdb", version=duckdb.__version__ + "+iceberg." + EXTENSIONS["iceberg"], rows=rows)
+def run_duckdb(metadata, doc, types, reader=None):
+    if reader is None:
+        from duckdb_reader import collect
+        return collect(metadata, doc["query"], types)
+    request = canonical(dict(q=doc["query"], types=types))
+    p = subprocess.run([str(reader.absolute()), "-I", str(READER.with_name("duckdb_reader.py")), str(metadata)],
+                       input=request, capture_output=True, timeout=300)
+    require(p.returncode == 0, "DuckDB reader failed: " + p.stderr.decode(errors="replace")[-1600:])
+    return parse(p.stdout)
 
 
-def collect(metadata, query, reader=None, freeze_only=False):
+def collect(metadata, query, reader=None, freeze_only=False, *, duckdb_only=False, duckdb_reader=None):
     metadata = metadata.absolute()
     doc = freeze(metadata, query)
     types = validate_snapshot(doc)
     root = metadata.parent.parent
     out = {"snapshot": doc}
     if not freeze_only:
-        jobs = [("pyiceberg", sys.executable), ("duckdb", None)]
+        jobs = [("duckdb", None)]
+        if not (duckdb_only or duckdb_reader):
+            jobs.insert(0, ("pyiceberg", sys.executable))
         if reader is not None:
             jobs.append(("candidate", reader.absolute()))
+        if duckdb_reader is not None:
+            jobs.append(("candidate", None))
         for label, python in jobs:
-            measured = (run_duckdb(metadata, doc, types) if python is None
+            alternate = duckdb_reader if label == "candidate" else None
+            measured = (run_duckdb(metadata, doc, types, alternate) if python is None
                         else run_python(python, metadata, doc, types))
             result = dict(format=RESULT, binding=doc["binding"], columns=query["columns"], **measured)
             validate_result(result, doc, types)
@@ -87,6 +84,9 @@ def main():
                         help="run kernel verification and write acceptance.lean and verdict.json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reader", type=Path, help="trusted Python interpreter for another PyIceberg release")
+    mode.add_argument("--duckdb-only", action="store_true", help="measure the pinned DuckDB without PyIceberg")
+    mode.add_argument("--duckdb-reader", type=Path,
+                      help="measure current DuckDB and the DuckDB in this trusted Python environment")
     mode.add_argument("--freeze-only", action="store_true", help="export only the independent inventory")
     mode.add_argument("--recheck", type=Path, help="require the same snapshot bytes and physical inventory")
     args = parser.parse_args()
@@ -96,7 +96,8 @@ def main():
         parser.error("--certify needs at least one engine run")
     try:
         q = read(args.query)
-        docs = collect(args.metadata, q, args.reader, args.freeze_only or args.recheck is not None)
+        docs = collect(args.metadata, q, args.reader, args.freeze_only or args.recheck is not None,
+                       duckdb_only=args.duckdb_only, duckdb_reader=args.duckdb_reader)
         snap = docs["snapshot"]
         if args.recheck:
             require(canonical(snap) == canonical(read(args.recheck)), "frozen snapshot no longer matches")
@@ -116,6 +117,9 @@ def main():
                               physicalRows=sum(len(f["rows"]) for f in snap["inventory"]["files"]),
                               results={k: len(v["rows"]) for k, v in docs.items() if k != "snapshot"}),
                          sort_keys=True))
+    except Unavailable as exc:
+        print(json.dumps(exc.args[0], sort_keys=True))
+        return 2
     except Exception as exc:
         parser.error(f"capture incomplete: {exc}")
 

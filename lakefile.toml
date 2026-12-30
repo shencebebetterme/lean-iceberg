@@ -1,0 +1,9 @@
+name = "lean-iceberg"
+version = "0.1.0"
+defaultTargets = ["Iceberg"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Iceberg"
